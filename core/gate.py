@@ -222,17 +222,15 @@ class Gate:
         # racing on each other's in-progress files. Never blocks (it's just an appended
         # directive that flows through validate_tighten); opt-in (default None).
         self.coordination_directive = (coordination_directive or "").strip() or None
-        # Cost-aware routing (ADVISORY): when a non-empty model catalog is supplied, every
-        # RELEASED dispatch is annotated with the worker model the router would pick and the
-        # dollars it would save. It runs strictly after release, never blocks, and never
-        # touches the dispatched prompt — purely an observability layer on the audit row.
-        self._router_catalog = router_catalog or None
+        # None disables advisory routing. An empty catalog records an abstention.
+        # Routing annotates the audit row only after the gate releases the prompt.
+        self._router_catalog = router_catalog
         self._router_config = router_config
         self._local_probe = local_probe
 
     @property
     def routing_enabled(self) -> bool:
-        return bool(self._router_catalog)
+        return self._router_catalog is not None
 
     def _annotate_route(self, record, difficulty: int):
         """Advisory: compute the worker model the router would pick for a released
@@ -242,7 +240,9 @@ class Gate:
 
         from core.router import choose_worker
         try:
-            alive = bool(self._local_probe.alive()) if self._local_probe is not None else False
+            alive = False
+            if self._router_catalog and self._local_probe is not None:
+                alive = bool(self._local_probe.alive())
             d = choose_worker(record.tier, self._router_catalog, difficulty=int(difficulty or 0),
                               local_alive=alive, cfg=self._router_config)
             return _replace(record, routed_model=d.model_id, routed_lab=d.lab,

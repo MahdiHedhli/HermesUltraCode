@@ -1,63 +1,53 @@
-# Upstream proposal: per-task model/provider selection in Hermes `delegate_task`
+# Worker model binding in Hermes
 
-**Status:** draft for a Hermes PR. HermesUltraCode ships the routing *brain* today as an
-advisory layer (`HERMESULTRACODE_ROUTING=1`); this is the one upstream change that lets it
-*bind* per task instead of only annotating the audit row.
+Reviewed December 8, 2026 at Hermes Agent `1e1de36c3cb114d0235f59b6a4043a6b748bcc1f`
+and official plugins `9a69933f4fccbdbbf41dd4067f68acc25f0f8583`. These findings
+describe the source revisions. Offline checks exercised the upstream default and optional
+backend methods with synthetic configuration. They confirmed the declared task parameters,
+explicit routes, and the empty route returned on omission with no default configured for
+the optional backends. No provider or operator machine was contacted for these checks.
 
-## The gap
+## HermesUltraCode
 
-Hermes can already run a subagent on a different `provider:model` pair, including a local
-OpenAI-compatible endpoint (LM Studio, Ollama). But the binding is resolved from **one
-global `delegation:` config block**, the same value for every subagent:
+The optional `core/router.py` recommendation is written to a released dispatch's audit
+record. If no candidate clears the filters it records `no_eligible_worker`. Empty model
+and lab fields identify the abstention. Estimated cost and savings are zero. The release
+decision comes from the gate. The legacy `RouterConfig.default_api_worker` and
+`HERMESULTRACODE_DEFAULT_API_WORKER` settings remain accepted for compatibility.
+They no longer provide a fallback or override eligibility. The Hermes execution route can differ
+from the audit recommendation. See [gate integration](../core/gate.py) and the
+[delegate hook](../adapters/hermes_hook.py).
 
-- `tools/delegate_tool.py` → `_resolve_delegation_credentials(cfg, parent_agent)` reads
-  `delegation.base_url / model / provider / api_mode` and returns one credential bundle.
-- The agent-facing tool handler extracts `goal / context / toolsets / tasks / role /
-  background` from the call args (`delegate_tool.py` ~`:3112`) — there is **no `model`**
-  read from the per-call args, so a caller (or a middleware like the UltraCode gate) cannot
-  request a model per dispatch.
-- The spawn path already *accepts* a model (`spawn(..., model=...)` ~`:779/:826`) and
-  resolves `creds["model"] / creds["provider"]` (~`:2228`), so the plumbing exists — it is
-  just not reachable per task.
+## Upstream execution interfaces
 
-Net: an orchestrator that wants cheap tasks on a local box and hard tasks on a frontier
-model has no per-task lever. Cost-aware routing can decide, but cannot act.
+| Interface | How Hermes selects a worker |
+| --- | --- |
+| Default `delegate_task` backend | The bundled backend takes its model/provider from the delegation config, with parent-route inheritance. It declares no per-task route parameters. Adding a raw `model` field to the task is unsupported. [Backend implementation][default] |
+| Optional advanced-delegation plugin | Version 1.2.1 requires Hermes 0.22.5 or later. The active backend exposes a configured `option` through `model_map` or a configured `profile` through `profile_routes`. An omitted choice can select the configured default or the parent. A profile carries its own credentials and terminal policy. Check the active session's schema and resolve the named route. [Manifest][manifest] and [behavior][advanced] |
+| Stock Kanban | `hermes kanban create` accepts `--model` and an optional `--provider`. `hermes kanban set-model` changes the next dispatch. At the pinned revision the owner verifies the running claim and assignee, reads the card's model and provider overrides, and builds its launch policy. Without a model override the worker normally uses the assignee's config. [CLI documentation][kanban] and [gateway implementation][gateway] |
 
-## Proposed change (minimal, additive, backward-compatible)
+## Requirements before connecting a route to execution
 
-Let a single delegation be overridden per call, falling back to the global block when
-absent. Two equally small options:
+A future adapter must stop on abstention before invoking a backend that could inherit a
+default. For each initial attempt and retry, check the resolved provider, endpoint and
+model against the same risk tier, capability floor, local trust and liveness limits, and
+full input plus output budget. The advisory gate path uses token estimates. Execution
+requires a budget for the assembled request, including tools and output allowance.
 
-1. **Per-task override (preferred).** Accept optional `model` (and optional `provider`) on
-   a task and on the single-task form, threaded into `_resolve_delegation_credentials` as
-   an override that wins over `cfg` but inherits everything else (api_key, base_url):
-   ```python
-   delegate_task(tasks=[
-     {"goal": "...", "model": "local/gemma-4-31b"},      # cheap/free
-     {"goal": "...", "model": "anthropic/claude-opus"},  # hard
-   ])
-   ```
-2. **Role → delegation profile map.** Add `delegation.profiles: {role: {provider, model,
-   base_url}}` and select by the existing `role` arg (already read at `:3119`). Routers set
-   `role`; no new arg surface.
+Preserve reviewer independence and the gate's release decision. Check that a destination
+is approved for the task data and that a profile's credentials, skills, tools and
+permissions are authorized for the task. A route name or gate release alone does not grant
+permission to transmit the payload, change approval settings, or perform external actions.
 
-Either way: when no override/profile is given, behavior is **identical to today** (the
-global `delegation:` block), so it is safe to land dark.
+Hermes model routes may inherit a configured fallback chain. A profile route uses its
+own profile's chain. Every reachable destination needs the same checks, or the relevant
+chain must be disabled and verified. Prove the effective binding and failure behavior with
+a synthetic task on the installed Hermes version before enabling any dispatch. See
+[upstream route resolution][routes].
 
-## How HermesUltraCode would use it
-
-The gate's `tool_request` middleware already rewrites the `delegate_task` args per task. On
-the day this lands, `RouteDecision.model_id` (from `core/router.py:choose_worker`) is written
-onto each task (`args["model"]` or the chosen `role`) right where the directory/coordination
-directives are already appended — a one-line change in `adapters/hermes_hook.py`. The
-advisory `est_cost_usd / est_savings_usd` columns then describe *real* routing instead of a
-counterfactual.
-
-## Safety notes for reviewers
-
-- The change is **additive and opt-in**; the default path is unchanged.
-- It does not touch the cross-lab **reviewer ≠ orchestrator** rule (that is resolved
-  separately at gate/CLI startup), and HermesUltraCode keeps risk-gating local models off
-  elevated / merge-authority work regardless of cost (`core/router.py`).
-- Hermes already inherits a **fallback provider chain** for subagents (`delegate_tool.py`
-  ~`:1183`), so a down local box recovers without any new cascade logic in the plugin.
+[default]: https://github.com/NousResearch/hermes-agent/blob/1e1de36c3cb114d0235f59b6a4043a6b748bcc1f/plugins/delegation/default/__init__.py#L1-L38
+[manifest]: https://github.com/NousResearch/hermes-official-plugins/blob/9a69933f4fccbdbbf41dd4067f68acc25f0f8583/advanced-delegation/plugin.yaml
+[advanced]: https://github.com/NousResearch/hermes-official-plugins/blob/9a69933f4fccbdbbf41dd4067f68acc25f0f8583/advanced-delegation/README.md#how-it-works
+[kanban]: https://github.com/NousResearch/hermes-agent/blob/1e1de36c3cb114d0235f59b6a4043a6b748bcc1f/website/docs/user-guide/features/kanban.md#per-task-model-override
+[gateway]: https://github.com/NousResearch/hermes-agent/blob/1e1de36c3cb114d0235f59b6a4043a6b748bcc1f/gateway/session_kanban.py#L21-L82
+[routes]: https://github.com/NousResearch/hermes-agent/blob/1e1de36c3cb114d0235f59b6a4043a6b748bcc1f/agent/subagents/routes.py#L188-L256

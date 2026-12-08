@@ -4,6 +4,7 @@ thin FastAPI backend) that reuses the gate's data layer over the SHARED store.""
 import json
 import os
 import unittest
+from dataclasses import replace
 
 import tests.helpers  # noqa: F401 - puts repo root on sys.path
 
@@ -43,6 +44,38 @@ class DashboardPluginTest(unittest.TestCase):
                   "route_reason", "route_required_tier"):
             self.assertIn(k, s)
         self.assertEqual(s["routed_model"], "local/gemma")
+
+    def test_routing_abstention_and_historical_fallback_metrics(self):
+        from core.store import DispatchRecord
+        from core.store_sqlite import SqliteAuditStore
+        from server.views import compute_metrics, record_summary
+
+        store = SqliteAuditStore(":memory:")
+        self.addCleanup(store.close)
+        row = DispatchRecord(id="none", ts="t", base_prompt="synthetic", added_directives=(),
+                             dispatched_prompt="synthetic", verdict="pass", tier="elevated",
+                             reviewer_model="reviewer", decision="dispatched", round_count=1,
+                             route_reason="no_eligible_worker", route_required_tier=3)
+        store.append(row)
+        only_abstention = compute_metrics(store)["routing"]
+        self.assertEqual(only_abstention, {
+            "advised_total": 0, "advised_local": 0, "advised_cloud": 0,
+            "no_eligible_worker": 1, "est_cost_usd": 0.0, "est_savings_usd": 0.0,
+            "baseline_cloud_usd": 0.0,
+        })
+        summary = record_summary(store.all()[0])
+        self.assertEqual(summary["route_reason"], "no_eligible_worker")
+        self.assertEqual(summary["routed_model"], "")
+        self.assertTrue(summary["released"])
+
+        store.append(replace(row, id="old", routed_model="cloud/legacy",
+                             route_reason="fallback_no_candidate", est_cost_usd=0.012))
+        store.append(replace(row, id="off", route_reason="", route_required_tier=0))
+        mixed = compute_metrics(store)["routing"]
+        self.assertEqual(mixed["advised_total"], 1)
+        self.assertEqual(mixed["advised_cloud"], 1)
+        self.assertEqual(mixed["no_eligible_worker"], 1)
+        self.assertEqual(mixed["est_cost_usd"], 0.012)
 
     def test_frontend_is_buildless_and_registers(self):
         js = open(os.path.join(DASH, "dist/index.js"), encoding="utf-8").read()

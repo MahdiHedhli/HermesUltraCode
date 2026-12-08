@@ -306,9 +306,8 @@ a worker run un-vetted (invariant 1).
 
 ## Cost-aware routing (local-first, multi-model)
 
-Run subagents on the **cheapest model that can actually do the task**, and strongly prefer a
-**local model** (LM Studio / Ollama on your own box) whose marginal cost is ~0. This ships in
-three parts, default-off and safe:
+Worker configuration controls which model runs. The optional cost router estimates which
+eligible model would be cheapest. These settings can produce different choices.
 
 **① Run subagents on your local box (config, zero code).** `hermes ultracode-local` probes
 your local endpoint, shows the loaded models, and prints (or `--apply` writes, after a backup)
@@ -331,10 +330,11 @@ tier** — `max(blast-radius tier, the reviewer's `difficulty` hint)` — out of
 `effective_cost` that costs it at ~electricity scaled by a single **`local_bias`** knob, but is
 **risk-gated off** elevated / merge-authority work no matter how cheap, capped at a
 `local_trusted_tier` (default 2, so a quantized local model never takes tier-3 work), and
-skipped if a non-blocking liveness probe says the box is down. The decision is **advisory**: it
-never blocks and never changes the dispatched prompt — it annotates the audit row with the
-model it *would* pick and the **dollars saved vs cloud**, surfaced in `/api/metrics → routing`
-and the dashboard. Tune with `HERMESULTRACODE_LOCAL_BIAS`, `…_LOCAL_TRUSTED_TIER`,
+skipped if the liveness probe reports the box down. Candidates must also fit the estimated
+input and output tokens. When no model qualifies, the audit reason is `no_eligible_worker`,
+with empty model and lab fields and zero estimated cost and savings. A configured default
+cannot override these filters. On this path the gate retains dispatch authority and the
+router only records an estimate. Tune with `HERMESULTRACODE_LOCAL_BIAS`, `…_LOCAL_TRUSTED_TIER`,
 `…_LOCAL_BASE_URL`, `…_LOCAL_BOX_WATTS`, `…_USD_PER_KWH`.
 
 <p align="center">
@@ -342,14 +342,11 @@ and the dashboard. Tune with `HERMESULTRACODE_LOCAL_BIAS`, `…_LOCAL_TRUSTED_TI
 </p>
 <p align="center"><sub>The <b>Cost</b> sub-tab — <b>dollars saved vs an all-cloud baseline</b>, the local-vs-cloud split, and a per-dispatch table of <i>what the router picked and why</i>. Standard/trivial work lands on the local model; <code>elevated</code>/<code>merge_adjacent</code> is risk-gated to cloud regardless of price.</sub></p>
 
-**③ Per-task binding (upstream).** Hermes binds the worker model from one *global* delegation
-block, so true per-task routing needs a small, additive Hermes change. The advisory router
-flips to *binding* with a one-line adapter change the day it lands — see
-[docs/upstream-routing.md](docs/upstream-routing.md).
-
-> Routing is a **sibling** of the security gate, not part of it: the gate stays tighten-only /
-> fail-closed; the router is a separate, deterministic cost/observability layer. Risk overrides
-> cost, always.
+**③ Model binding.** Stock Hermes uses the delegation configuration or parent route for
+the default `delegate_task` backend. The optional official advanced-delegation plugin adds
+named model or profile choices per task. Stock Kanban accepts a model and provider per
+card. HermesUltraCode writes its advisory recommendation only to the audit record.
+See [verified upstream interfaces and execution boundaries](docs/upstream-routing.md).
 
 ### Driving it: `/ultracode` + on-load dashboard
 

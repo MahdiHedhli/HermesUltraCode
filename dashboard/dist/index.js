@@ -128,36 +128,39 @@
     var r = metrics && metrics.routing;
     if (!r) {
       return e("div", cls("uc-muted"),
-        "Cost-aware routing is off. Set ", e("code", null, "HERMESULTRACODE_ROUTING=1"),
-        " to see the model the router would pick for each dispatch and the dollars it would save vs cloud.");
+        "No routing decisions recorded. Enable ", e("code", null, "HERMESULTRACODE_ROUTING=1"),
+        " to see advisory decisions on released dispatches.");
     }
     var saved = +r.est_savings_usd || 0, base = +r.baseline_cloud_usd || 0, spent = +r.est_cost_usd || 0;
     var pct = base > 0 ? Math.round(100 * saved / base) : 0;
     var localPct = r.advised_total ? Math.round(100 * r.advised_local / r.advised_total) : 0;
-    var routed = (Array.isArray(rows) ? rows : []).filter(function (x) { return x.routed_model; });
+    var decisions = (Array.isArray(rows) ? rows : []).filter(function (x) {
+      return x.routed_model || x.route_reason === "no_eligible_worker";
+    });
     return e("div", null,
       e("div", cls("uc-cost-hero"),
-        e("div", cls("uc-cost-big"), usd(saved), e("span", cls("uc-cost-cap"), " saved vs all-cloud")),
+        e("div", cls("uc-cost-big"), usd(saved), e("span", cls("uc-cost-cap"), " estimated savings vs all-cloud")),
         e("div", cls("uc-cost-sub"),
-          usd(spent), " spent", " · ", usd(base), " baseline", " · ", e("b", null, pct + "% saved"))),
+          usd(spent), " estimated cost", " · ", usd(base), " baseline", " · ", e("b", null, pct + "% estimated savings"))),
       e("div", cls("uc-counts"),
         badge(r.advised_local + " local", "ok"), " ", badge(r.advised_cloud + " cloud", "tier"), " ",
-        e("span", cls("uc-muted"), r.advised_total + " routed dispatches")),
+        e("span", cls("uc-muted"), r.advised_total + " worker recommendations"),
+        r.no_eligible_worker ? badge(r.no_eligible_worker + " without an eligible worker", "tier") : null),
       e("div", cls("uc-bar"), e("div", { className: "uc-bar-fill", style: { width: localPct + "%" } })),
       e("h3", cls("uc-h3"), "Per-dispatch routing", e("span", cls("uc-muted"), " · what the router picked + why")),
       e("table", cls("uc-table"),
         e("thead", null, e("tr", null, ["Time", "Tier", "Need", "Worker", "Why", "Cost", "Saved"].map(
           function (t, i) { return e("th", { key: i }, t); }))),
-        e("tbody", null, routed.length
-          ? routed.map(function (x, i) {
+        e("tbody", null, decisions.length
+          ? decisions.map(function (x, i) {
               return e("tr", { key: i },
                 e("td", null, x.ts),
                 e("td", null, badge(x.tier, "tier")),
                 e("td", null, "t" + (x.route_required_tier || "?")),
-                e("td", null, e("code", null, x.routed_model || "—"), " ",
+                e("td", null, e("code", null, x.routed_model || "None"), " ",
                   x.routed_is_local ? badge("local", "ok") : null),
                 e("td", cls("uc-muted"), x.route_reason || ""),
-                e("td", null, usd(x.est_cost_usd)),
+                e("td", null, x.routed_model ? usd(x.est_cost_usd) : "N/A"),
                 e("td", null, (+x.est_savings_usd > 0)
                   ? e("b", cls("uc-saved"), usd(x.est_savings_usd)) : "—"));
             })
