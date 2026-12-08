@@ -40,6 +40,23 @@ class AdapterSeamTest(unittest.TestCase):
         self.assertTrue(out["args"][GOAL_ARG].startswith("Refactor the CSV exporter."))
         self.assertIn("Add unit tests for empty input.", out["args"][GOAL_ARG])
 
+    def test_no_eligible_worker_records_only_advice(self):
+        from core.catalog import CatalogEntry
+
+        weak = CatalogEntry("synthetic/weak", "synthetic", capability_tier=1)
+        h, gate = hdg([verdict_json("pass", ["Keep the CSV format."])],
+                      router_catalog={weak.model_id: weak})
+        args = dict(DELEGATE_ARGS)
+        out = h.tool_request(DISPATCH_TOOL, args, tool_call_id="abstain")
+        self.assertEqual(set(out["args"]), set(DELEGATE_ARGS))
+        self.assertEqual(out["args"]["context"], DELEGATE_ARGS["context"])
+        self.assertEqual(out["args"]["toolsets"], DELEGATE_ARGS["toolsets"])
+        self.assertIn("Keep the CSV format.", out["args"][GOAL_ARG])
+        self.assertIsNone(h.pre_tool_call(DISPATCH_TOOL, out["args"], tool_call_id="abstain"))
+        row, = gate.store.all()
+        self.assertEqual((row.route_reason, row.routed_model), ("no_eligible_worker", ""))
+        self.assertEqual(gate.reviewer.calls, 1)
+
     def test_pre_tool_call_allows_released(self):
         h, _ = hdg([verdict_json("pass", [])])
         self.assertIsNone(h.pre_tool_call(DISPATCH_TOOL, dict(DELEGATE_ARGS), tool_call_id="tc1"))

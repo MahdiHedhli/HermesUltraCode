@@ -4,8 +4,8 @@ verdict, and the non-raising local liveness probe. All offline, no provider call
 import unittest
 
 from core import local_probe
-from core.catalog import load_catalog
-from core.router import choose_worker, effective_cost, real_cost_usd, required_tier
+from core.catalog import CatalogEntry, load_catalog
+from core.router import RouterConfig, choose_worker, effective_cost, real_cost_usd, required_tier
 from core.tiering import TIER_ELEVATED, TIER_MERGE_ADJACENT, TIER_STANDARD, TIER_TRIVIAL
 from core.verdict import parse_verdict
 
@@ -80,31 +80,51 @@ class ChooseWorkerTest(unittest.TestCase):
         d = choose_worker(TIER_STANDARD, CAT, est_in=40000, est_out=10000)  # 50k > gemma 32768
         self.assertFalse(d.is_local)
 
-    def test_no_candidate_names_fallback_with_real_cost(self):
-        small = load_catalog({"models": {"c/h": {"lab": "c", "capability_tier": 1, "ctx": 200000,
-                                                  "usd_per_mtok_in": 1.0, "usd_per_mtok_out": 1.0}}})
-        d = choose_worker(TIER_ELEVATED, small)
-        self.assertEqual(d.reason, "fallback_no_candidate")
-        self.assertEqual(d.model_id, "c/h")
-        self.assertGreater(d.est_cost_usd, 0.0)   # S1: a real cloud fallback reports real spend
+    def test_no_candidate_abstains(self):
+        weak = CatalogEntry("cloud/weak", "remote", capability_tier=1, usd_per_mtok_in=1)
+        local = CatalogEntry("local/test", "local", capability_tier=3, is_local=True)
+        short = CatalogEntry("cloud/short", "remote", capability_tier=3, ctx=4499)
+        # The default estimates total 4500 tokens. Raise the local ceiling to 3
+        # in the risk cases so only the escalating-tier restriction excludes it.
+        cases = [
+            ("under-tier cloud", TIER_ELEVATED, [weak], "", 0, 3, True, 3),
+            ("configured cloud", TIER_STANDARD, [weak], weak.model_id, 0, 3, True, 2),
+            ("unknown default", TIER_ELEVATED, [weak], "unknown", 0, 3, True, 3),
+            ("context overflow", TIER_STANDARD, [short], short.model_id, 0, 3, True, 2),
+            ("local only", TIER_ELEVATED, [local], "", 0, 3, True, 3),
+            ("configured local", TIER_MERGE_ADJACENT, [weak, local], local.model_id, 0, 3, True, 3),
+            ("local offline", TIER_STANDARD, [local], local.model_id, 0, 3, False, 2),
+            ("local ceiling", TIER_TRIVIAL, [local], "", 3, 2, True, 3),
+            ("empty catalog", TIER_STANDARD, [], "unknown", 0, 3, True, 2),
+        ]
+        for name, tier, entries, default, hint, ceiling, alive, floor in cases:
+            with self.subTest(name):
+                cfg = RouterConfig(default_api_worker=default, local_trusted_tier=ceiling)
+                catalog = {m.model_id: m for m in entries}
+                d = choose_worker(tier, catalog, difficulty=hint, local_alive=alive, cfg=cfg)
+                self.assertEqual(d.to_dict(), {
+                    "model_id": "", "lab": "", "is_local": False, "required_tier": floor,
+                    "reason": "no_eligible_worker", "est_cost_usd": 0.0,
+                    "baseline_cloud_usd": 0.0, "est_savings_usd": 0.0,
+                })
 
-    def test_typod_default_api_worker_falls_through(self):
-        from core.router import RouterConfig
-        small = load_catalog({"models": {"c/h": {"lab": "c", "capability_tier": 1, "ctx": 200000,
-                                                  "usd_per_mtok_in": 1.0, "usd_per_mtok_out": 1.0}}})
-        d = choose_worker(TIER_ELEVATED, small, cfg=RouterConfig(default_api_worker="nope/typo"))
-        self.assertEqual(d.model_id, "c/h")        # N1: unknown default => cheapest real cloud
+    def test_eligible_cloud_at_exact_context_limit(self):
+        # The configured legacy default must never displace a qualifying worker.
+        weak = CatalogEntry("cloud/weak", "remote", capability_tier=1)
+        fit = CatalogEntry("cloud/fit", "remote", capability_tier=3, ctx=4500,
+                           usd_per_mtok_in=1, usd_per_mtok_out=2)
+        d = choose_worker(TIER_ELEVATED, {m.model_id: m for m in (weak, fit)},
+                          cfg=RouterConfig(default_api_worker=weak.model_id))
+        self.assertEqual((d.model_id, d.reason), (fit.model_id, "api_cheapest"))
+        self.assertAlmostEqual(d.est_cost_usd, 0.006)
+        self.assertEqual(d.baseline_cloud_usd, d.est_cost_usd)
+        self.assertEqual(d.est_savings_usd, 0.0)
 
     def test_cost_helpers(self):
         sonnet = CAT["anthropic/claude-sonnet"]
         self.assertAlmostEqual(real_cost_usd(sonnet, 1_000_000, 0), 3.0)       # in price
         self.assertEqual(real_cost_usd(CAT["local/gemma"], 1_000_000, 1_000_000), 0.0)
-        self.assertLess(effective_cost(CAT["local/gemma"], 3000, 1500, _CFG()), 0.01)
-
-
-def _CFG():
-    from core.router import RouterConfig
-    return RouterConfig()
+        self.assertLess(effective_cost(CAT["local/gemma"], 3000, 1500, RouterConfig()), 0.01)
 
 
 class VerdictDifficultyTest(unittest.TestCase):

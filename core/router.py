@@ -2,10 +2,9 @@
 
 Given a released dispatch's blast-radius tier and an optional difficulty hint, pick the
 cheapest catalog model that clears the required capability tier, strongly preferring a
-local model whose marginal cost is ~0. Pure and deterministic. It runs ONLY after the gate
-has already released a dispatch and it NEVER blocks — today it annotates the audit row with
-the model it *would* pick and the dollars that choice would save (real binding waits on a
-per-task model override landing in Hermes; see docs/upstream-routing.md).
+local model whose marginal cost is ~0. If the eligible set is empty, record an
+abstention. This advisory runs after the gate releases a dispatch and only annotates
+its audit row. See docs/upstream-routing.md for Hermes worker binding options.
 
 Two safety rules are structural here:
   * **Risk overrides cost.** A local model is never eligible for an escalating-tier task
@@ -45,7 +44,7 @@ class RouterConfig:
     box_watts: float = 120.0        # local box draw under load, for the electricity estimate
     usd_per_kwh: float = 0.20
     local_trusted_tier: int = 2     # capability ceiling for any local model
-    default_api_worker: str = ""    # sanctioned fallback model id when nothing is eligible
+    default_api_worker: str = ""    # legacy configuration field, retained for caller compatibility
 
 
 @dataclass(frozen=True)
@@ -54,7 +53,7 @@ class RouteDecision:
     lab: str
     is_local: bool
     required_tier: int
-    reason: str                     # "local" | "api_cheapest" | "fallback_no_candidate"
+    reason: str                     # "local" | "api_cheapest" | "no_eligible_worker"
     est_cost_usd: float             # real $ of the chosen model for this dispatch (0 for local)
     baseline_cloud_usd: float       # real $ of the cheapest eligible CLOUD model (savings denom)
     est_savings_usd: float          # max(0, baseline_cloud_usd - est_cost_usd)
@@ -124,26 +123,13 @@ def choose_worker(
         if m.is_local and (risk_gated or not local_alive):  continue   # risk + liveness gate
         candidates.append(m)
 
+    if not candidates:
+        return RouteDecision(model_id="", lab="", is_local=False, required_tier=req,
+                             reason="no_eligible_worker", est_cost_usd=0.0,
+                             baseline_cloud_usd=0.0, est_savings_usd=0.0)
+
     cloud = [m for m in candidates if not m.is_local]
     baseline_cloud = min((real_cost_usd(m, est_in, est_out) for m in cloud), default=0.0)
-
-    if not candidates:
-        # Nothing eligible: name the sanctioned default if it's a REAL catalog model, else the
-        # cheapest cloud model in the whole catalog (under-tier, flagged by the reason). Purely
-        # advisory — the gate already released, so this can never block a dispatch.
-        entry = catalog.get(cfg.default_api_worker)        # None if unset OR typo'd (N1)
-        if entry is None:
-            pool = [m for m in catalog.values() if not m.is_local] or list(catalog.values())
-            entry = min(pool, key=lambda m: real_cost_usd(m, est_in, est_out)) if pool else None
-        if entry is None:
-            return RouteDecision("", "", False, req, "fallback_no_candidate", 0.0, baseline_cloud, 0.0)
-        # Report the fallback's REAL cost (S1): an under-tier cloud fallback still spends dollars,
-        # so a 0.0 here would silently under-count spend in the savings ledger.
-        est = real_cost_usd(entry, est_in, est_out)
-        return RouteDecision(entry.model_id, entry.lab, entry.is_local, req,
-                             "fallback_no_candidate", est, baseline_cloud,
-                             max(0.0, baseline_cloud - est))
-
     chosen = min(candidates, key=lambda m: effective_cost(m, est_in, est_out, cfg))
     est = real_cost_usd(chosen, est_in, est_out)
     reason = "local" if chosen.is_local else "api_cheapest"

@@ -84,6 +84,34 @@ class GateEndToEndTest(unittest.TestCase):
         gate.review_and_dispatch(BASE, standard_meta())
         self.assertEqual(gate.store.all()[-1].routed_model, "")
 
+    def test_empty_catalog_records_abstention_after_release(self):
+        from unittest.mock import Mock
+
+        probe = Mock()
+        gate = make_gate(reviewer_responses=[verdict_json("pass", [], difficulty=3)],
+                         router_catalog={}, local_probe=probe)
+        result = gate.review_and_dispatch(BASE, standard_meta())
+        self.assertTrue(result.released)
+        self.assertEqual(result.dispatched_prompt, BASE)
+        rec, = gate.store.all()
+        self.assertEqual((rec.routed_model, rec.routed_lab, rec.route_required_tier, rec.route_reason),
+                         ("", "", 3, "no_eligible_worker"))
+        self.assertEqual((rec.est_cost_usd, rec.est_savings_usd), (0.0, 0.0))
+        probe.alive.assert_not_called()
+
+    def test_routing_is_skipped_on_review_block(self):
+        from unittest.mock import patch
+        from core.catalog import load_catalog
+
+        gate = make_gate(reviewer_responses=[verdict_json("block")], router_catalog=load_catalog())
+        with patch("core.router.choose_worker") as choose:
+            result = gate.review_and_dispatch(BASE, DispatchMeta(carries_merge_authority=True))
+        self.assertFalse(result.released)
+        self.assertTrue(result.escalated)
+        self.assertIsNone(result.dispatched_prompt)
+        choose.assert_not_called()
+        self.assertEqual(gate.store.all()[0].route_reason, "")
+
     def test_routing_risk_gates_local_for_elevated(self):
         # An elevated-tier dispatch is never advised onto the local box, even with it alive.
         from core.catalog import load_catalog
